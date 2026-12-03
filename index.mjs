@@ -140,8 +140,11 @@ const TOKEN_TIMEOUT_MS = 60_000
 const REQUEST_TIMEOUT_MS = 30_000
 const MIN_CALLBACK_PORT = 10_000
 
-// magpie renews this long before the credential expires.
-const REFRESH_LEAD_MS = 30 * 60 * 1000
+// magpie renews this long before the credential expires. Credentials a
+// rotation mints live about 30 minutes (2026-12 measured), so the lead
+// must stay well under that: at 30 minutes every renewed credential is
+// due the moment it lands, and the renewal loop never lets it rest.
+const REFRESH_LEAD_MS = 20 * 60 * 1000
 // The loader renews in-band only this close to expiry, well after
 // magpie's own renewal, so the two never spend the one-time refresh
 // token twice.
@@ -2993,13 +2996,16 @@ export async function CodeArtsPlugin({ client }, options = {}) {
     const token = firstOf(cred.refresh_token)
     if (!token) return refreshCredential(cred, fetcher)
     const state = stateOf(cred)
-    if (state.renewed?.from === token) return state.renewed.next
+    // Only an in-flight renewal is shared. The result is NOT memoized
+    // across rotations: a credential STS mints is short-lived (about 30
+    // minutes), so a memoized one would still be due when a later refresh
+    // asks, and what it embeds — the refresh token already spent to mint
+    // it — would be written back over the newer rotation, cutting the
+    // one-time refresh-token chain and eventually turning the account
+    // away for good. Dedupe across concurrent callers is renewShared-
+    // Credential's, keyed by the chain's lineage.
     if (state.renewing?.from !== token) {
       const promise = renewSharedCredential(cred, () => refreshCredential(cred, fetcher))
-        .then((next) => {
-          state.renewed = { from: token, next }
-          return next
-        })
         .finally(() => {
           if (state.renewing?.promise === promise) state.renewing = null
         })
